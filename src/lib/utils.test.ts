@@ -7,6 +7,7 @@ import {
 	getDatabaseNameFromEnv,
 	getEnvValue,
 	isAutoDeployEnabled,
+	isValidGithubSignature,
 	normalizeRepositoryUrl,
 	setEnvValue,
 } from "./utils";
@@ -50,6 +51,54 @@ describe("normalizeRepositoryUrl", () => {
 				"https://dev.azure.com/OrganizationName/OtherProjectName/_git/RepositoryName",
 			),
 		);
+	});
+});
+
+describe("GitHub repository identity", () => {
+	test("matches GitHub HTTPS and SSH clone URLs regardless of case", () => {
+		const key = "github://organizationname/repositoryname";
+		for (const url of [
+			"https://github.com/OrganizationName/RepositoryName.git",
+			"https://github.com/organizationname/repositoryname",
+			"https://deploy-user:secret@github.com/OrganizationName/RepositoryName.git",
+			"git@github.com:OrganizationName/RepositoryName.git",
+			"ssh://git@ssh.github.com:443/OrganizationName/RepositoryName.git",
+		]) {
+			expect(normalizeRepositoryUrl(url)).toBe(key);
+		}
+	});
+
+	test("does not match repositories from different owners", () => {
+		expect(
+			normalizeRepositoryUrl("https://github.com/OrganizationName/RepositoryName"),
+		).not.toBe(
+			normalizeRepositoryUrl("https://github.com/OtherOwner/RepositoryName"),
+		);
+	});
+
+	test("keeps other Git hosts on their own URL identity", () => {
+		expect(
+			normalizeRepositoryUrl("https://git.example.com/Team/Repository.git"),
+		).toBe("https://git.example.com/Team/Repository");
+	});
+});
+
+describe("isValidGithubSignature", () => {
+	// test vector from GitHub's "Validating webhook deliveries" documentation
+	const body = "Hello, World!";
+	const secret = "It's a Secret to Everybody";
+	const signature =
+		"sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+	test("accepts the signature GitHub computes for the body", () => {
+		expect(isValidGithubSignature(body, signature, secret)).toBeTrue();
+	});
+
+	test("rejects a missing, malformed, or mismatched signature", () => {
+		expect(isValidGithubSignature(body, undefined, secret)).toBeFalse();
+		expect(isValidGithubSignature(body, "sha256=abc", secret)).toBeFalse();
+		expect(isValidGithubSignature(body, signature, "other-secret")).toBeFalse();
+		expect(isValidGithubSignature(`${body} `, signature, secret)).toBeFalse();
 	});
 });
 

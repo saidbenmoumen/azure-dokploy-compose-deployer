@@ -1,13 +1,15 @@
 # Azure Dokploy Auto Deployer
 
-A Bun/Hono webhook service that connects Azure DevOps Git pushes to Dokploy. It discovers applications dynamically across the Dokploy organization, deploys every enabled application matching the pushed repository and branch, and manages temporary preview applications for feature branches.
+A Bun/Hono webhook service that connects Azure DevOps and GitHub pushes to Dokploy. It discovers applications dynamically across the Dokploy organization, deploys every enabled application matching the pushed repository and branch, and manages temporary preview applications for feature branches.
 
 No Dokploy project, environment, or application IDs are configured. Applications are discovered from their Git source configuration.
 
 ## Features
 
 - Discovers applications across all accessible Dokploy projects and environments.
-- Matches Azure HTTPS and SSH repository URLs safely.
+- Matches Azure and GitHub HTTPS and SSH repository URLs safely.
+- Supports GitHub repositories as generic Git applications or GitHub-linked applications.
+- Verifies the signature of every GitHub delivery.
 - Deploys every application matching the repository and exact branch.
 - Respects Dokploy's **Auto Deploy** switch for deployment triggers.
 - Supports applications assigned to the local Dokploy host or remote deployment servers.
@@ -21,20 +23,23 @@ No Dokploy project, environment, or application IDs are configured. Applications
 
 ## How It Works
 
-Azure DevOps sends a `git.push` event to:
+Azure DevOps sends a `git.push` event, and GitHub sends a `push` event, to:
 
 ```text
 POST /webhook/azure
+POST /webhook/github
 ```
+
+Each route only translates its provider's payload. Everything after that is shared, so both providers behave the same.
 
 For each event, the service:
 
-1. Extracts the Azure repository and first branch ref update.
+1. Extracts the repository and branch ref update (the first one for Azure).
 2. Calls Dokploy `project.all` to discover accessible project, environment, and application IDs.
 3. Calls `application.one` for each application to read its complete source settings, Auto Deploy flag, and environment.
-4. Normalizes the Azure and Dokploy Git URLs and finds repository matches.
+4. Normalizes the pushed repository and each application's source into a repository identity and finds matches.
 5. Finds applications configured for the exact pushed branch.
-6. Deploys matching applications whose `autoDeploy` value is `true`.
+6. Deploys matching generic Git applications whose `autoDeploy` value is `true`. GitHub-linked applications are left to Dokploy, which deploys them itself.
 7. If no branch application exists, checks whether the repository has an enabled `staging` template.
 8. For eligible feature branches, duplicates staging, configures the preview, and deploys it.
 9. For deleted branches, removes managed preview resources.
@@ -43,7 +48,8 @@ For each event, the service:
 
 | Event state | Result |
 |---|---|
-| Matching repository and branch applications exist | Deploy every match with `autoDeploy === true` |
+| Matching repository and branch applications exist | Deploy every generic Git match with `autoDeploy === true` |
+| Matching GitHub-linked applications exist | Trigger nothing; Dokploy's GitHub webhook deploys them |
 | Matches exist but all have Auto Deploy disabled | Return success without triggering a deployment |
 | Some matches are enabled and some disabled | Deploy enabled matches and skip disabled matches |
 | New feature branch with one enabled `staging` app | Create and deploy a preview |
@@ -57,13 +63,20 @@ Disabled branch applications still count as existing. This prevents the service 
 
 ## Dokploy Setup
 
-### 1. Configure Generic Git Applications
+### 1. Configure Applications
 
-Azure repositories must be configured in Dokploy as **Git** applications (`sourceType: "git"`). The service reads:
+Azure repositories must be configured in Dokploy as **Git** applications (`sourceType: "git"`). GitHub repositories can be either **Git** applications or **GitHub** applications linked through Dokploy's GitHub provider (`sourceType: "github"`).
 
-- `customGitUrl` for repository identity.
-- `customGitBranch` for exact branch identity.
-- `autoDeploy` to decide whether deployment may be triggered.
+| Source type | Repository identity | Branch | Who deploys on push |
+|---|---|---|---|
+| Git | `customGitUrl` | `customGitBranch` | This service |
+| GitHub | `owner` and `repository` | `branch` | Dokploy's GitHub webhook |
+
+`autoDeploy` decides whether deployment may be triggered for both types.
+
+GitHub-linked applications are already deployed on push by Dokploy's own GitHub App webhook, so this service never triggers them on push; doing so would deploy every push twice. For those applications it only creates previews, gives each new preview its first deployment, and removes previews when branches are deleted. This requires Dokploy to be reachable from GitHub and its GitHub App to be installed on the repository.
+
+Keep Dokploy's built-in **Preview Deployments** disabled on GitHub-linked staging applications, otherwise a pull request produces a second preview.
 
 Repository names alone are never used for matching. This prevents repositories with identical names in different Azure organizations or projects from colliding.
 
@@ -75,6 +88,16 @@ https://{organization}.visualstudio.com/{project}/_git/{repository}
 git@ssh.dev.azure.com:v3/{organization}/{project}/{repository}
 ssh://git@ssh.dev.azure.com/v3/{organization}/{project}/{repository}
 ```
+
+and GitHub forms, which resolve to the same identity as a GitHub-linked application's owner and repository:
+
+```text
+https://github.com/{owner}/{repository}.git
+git@github.com:{owner}/{repository}.git
+ssh://git@ssh.github.com:443/{owner}/{repository}.git
+```
+
+Azure and GitHub identities never match each other, so an Azure push only affects applications pointing at Azure and a GitHub push only those pointing at GitHub.
 
 HTTPS credentials embedded in clone URLs are ignored for identity comparison and are not logged.
 
@@ -130,7 +153,7 @@ Generated hosts use a repository name, branch slug, and stable hash:
 {repository}-{branch}-{hash}.dev.example.com
 ```
 
-The hash includes the Azure repository ID and exact branch, preventing identical branch names in different repositories from colliding.
+The hash includes the provider's repository ID and exact branch, preventing identical branch names in different repositories from colliding. A repository moved from Azure to GitHub gets a new ID, so its previews get new hosts and database names.
 
 Configure wildcard DNS for the preview base domain so it resolves to the deployment server used by staging:
 
@@ -193,7 +216,7 @@ master
 dev
 ```
 
-The repository's Azure default branch is also protected, even when it has another name such as `trunk`.
+The repository's default branch is also protected, even when it has another name such as `trunk`.
 
 Protected applications still deploy normally when a matching application exists and Auto Deploy is enabled.
 
@@ -208,6 +231,9 @@ PORT=3000
 # Dokploy API base URL and API key
 DOKPLOY_URL=https://dokploy.example.com/api
 DOKPLOY_API_TOKEN=your-dokploy-api-token
+
+# Secret configured on the GitHub webhook
+GITHUB_WEBHOOK_SECRET=your-github-webhook-secret
 
 # Preview wildcard domain, without https://
 DOKPLOY_DEV_URL=dev.example.com
@@ -226,6 +252,7 @@ DATABASE_PASSWORD=your-database-password
 | `DOKPLOY_URL` | Yes | Dokploy API base URL, normally ending in `/api`. |
 | `DOKPLOY_API_TOKEN` | Yes | API key sent as `x-api-key`. |
 | `DOKPLOY_DEV_URL` | Yes | Preview base domain without a URL scheme. |
+| `GITHUB_WEBHOOK_SECRET` | For GitHub | Secret used to verify GitHub deliveries. `/webhook/github` rejects every request while it is unset. |
 | `DATABASE_HOST` | Yes | MariaDB host used for locks and optional preview databases. |
 | `DATABASE_USER` | Yes | MariaDB administrative user. |
 | `DATABASE_PASSWORD` | Yes | MariaDB administrative password. |
@@ -276,13 +303,30 @@ The service handles `git.push` events and branch refs under `refs/heads/`. Other
 
 Anyone able to send accepted webhook payloads could otherwise trigger deployments or preview cleanup.
 
+## GitHub Webhook Setup
+
+Create a webhook on the repository or organization:
+
+| Setting | Value |
+|---|---|
+| Payload URL | `https://auto-deployer.example.com/webhook/github` |
+| Content type | `application/json` |
+| Secret | The value of `GITHUB_WEBHOOK_SECRET` |
+| Events | Just the push event |
+
+Every delivery is verified against its `X-Hub-Signature-256` header before anything else happens. Requests with a missing or invalid signature get `401`, and the route returns `500` while `GITHUB_WEBHOOK_SECRET` is unset.
+
+The service handles `push` events for branch refs, including branch deletions, and answers `ping`. Other event types and tag refs are skipped.
+
+This webhook is separate from the one Dokploy's GitHub App uses. GitHub-linked applications need both: Dokploy's for deployments, this one for previews.
+
 ## Installation
 
 Requirements:
 
 - [Bun](https://bun.sh/)
 - A reachable Dokploy instance
-- An Azure DevOps repository
+- An Azure DevOps or GitHub repository
 - A reachable MariaDB/MySQL-compatible server
 - Wildcard DNS for preview deployments
 
@@ -343,7 +387,7 @@ Run the Bun test suite:
 bun test
 ```
 
-Tests cover repository URL normalization, repository-scoped naming, legacy cleanup naming, environment parsing, database-name safety, and Auto Deploy gating. Webhook regression tests use a local mock Dokploy API returning summary-only project responses, with database operations stubbed, to cover deployments, preview creation, cleanup, deletion, and API failures. No live services are modified by the tests.
+Tests cover repository URL normalization, GitHub signature verification, repository-scoped naming, legacy cleanup naming, environment parsing, database-name safety, and Auto Deploy gating for both providers and both GitHub source types. Webhook regression tests use a local mock Dokploy API returning summary-only project responses, with database operations stubbed, to cover deployments, preview creation, cleanup, deletion, and API failures. No live services are modified by the tests.
 
 ## Preview Lifecycle Details
 
@@ -365,7 +409,7 @@ If database creation, application update, domain setup, or deployment triggering
 
 ### Branch Deletion
 
-A deleted branch is recognized when Azure sends an all-zero `newObjectId`. Only matching applications named `@{branch}` are treated as managed previews. The service never removes protected branch applications.
+A deleted branch is recognized when Azure sends an all-zero `newObjectId` or GitHub sends `deleted: true`. Only matching applications named `@{branch}` are treated as managed previews. The service never removes protected branch applications.
 
 Database deletion is restricted to deterministic current or previous preview names. If an application points to another database name, the service refuses to drop it.
 
@@ -388,14 +432,16 @@ The Dokploy client currently uses:
 
 ## Current Limitations
 
-- Only Dokploy generic Git applications are matched for Azure events.
+- Only Dokploy generic Git applications are matched for Azure events; GitHub events match generic Git and GitHub-linked applications.
+- Requests are answered after the work finishes. GitHub marks a delivery as failed after 10 seconds without a response, so a slow preview creation can show as timed out in GitHub while it still completes here.
+- A duplicated GitHub-linked application still targets `staging` with Auto Deploy enabled for a moment before it is reconfigured. A push to `staging` in that window makes Dokploy deploy the copy as well.
 - One Dokploy API key inventories one active Dokploy organization.
 - Every inventory performs `application.one` for each accessible application in parallel; very large installations may need bounded concurrency or a direct index later.
 - Only the first ref update in an Azure push event is processed.
 - One enabled, non-copy `staging` application is allowed per repository.
 - All previews share one configured preview base domain and one MariaDB administration endpoint.
 - Preview creation is serialized, but branch deletion does not currently acquire the creation lock. Very rapid creation and deletion of the same branch can race.
-- The webhook endpoint has no built-in request authentication.
+- The Azure webhook endpoint has no built-in request authentication.
 
 ## Project Structure
 
@@ -403,7 +449,7 @@ The Dokploy client currently uses:
 src/
   index.ts                  Hono server and health endpoint
   routes/
-    webhook.ts              Azure event and preview lifecycle orchestration
+    webhook.ts              Azure and GitHub routes, shared preview lifecycle orchestration
   lib/
     application-inventory.ts Discover application locations and fetch full details
     database.ts             MariaDB locks, database, and user management
@@ -411,7 +457,7 @@ src/
     utils.ts                Repository, environment, and naming utilities
     utils.test.ts           Bun unit tests
     types/                  Auto-generated Dokploy API types; do not edit
-types.ts                    Azure DevOps webhook contracts
+types.ts                    Azure DevOps and GitHub webhook contracts
 ```
 
 ## Troubleshooting
@@ -426,9 +472,9 @@ The checked-in generated types predate this API change. No generation script is 
 
 Check that:
 
-- The Dokploy source type is generic Git.
-- `customGitUrl` points to the same Azure organization, project, and repository.
-- `customGitBranch` exactly matches the Azure branch, including case.
+- The Dokploy source type is generic Git. GitHub-linked applications are deployed by Dokploy's own GitHub webhook, not by this service.
+- `customGitUrl` points to the same Azure organization, project, and repository, or the same GitHub owner and repository.
+- `customGitBranch` exactly matches the pushed branch, including case.
 - Dokploy Auto Deploy is enabled.
 - The API key can read and deploy the application.
 
@@ -452,7 +498,7 @@ Check that `WP_HOME` exists in the staging application's own environment configu
 
 ### Multiple staging applications error
 
-Only one non-copy staging application is allowed per Azure repository. Disable or move additional staging applications to another branch before retrying.
+Only one non-copy staging application is allowed per repository, counting generic Git and GitHub-linked applications together. Disable or move additional staging applications to another branch before retrying.
 
 ### Dokploy API errors
 

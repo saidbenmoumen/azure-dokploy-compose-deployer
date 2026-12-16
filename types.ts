@@ -149,3 +149,28 @@ export interface PullRequestMergedEvent {
 }
 
 export type AzureEvent = GitPushEvent | PullRequestMergedEvent;
+
+export interface GitHubPushEvent {
+	ref: string;
+	before: string;
+	after: string;
+	created: boolean;
+	deleted: boolean;
+	repository: {
+		id: number;
+		name: string;
+		full_name: string;
+		default_branch: string;
+		clone_url?: string;
+		ssh_url?: string;
+		owner: {
+			login: string;
+		};
+	};
+	pusher?: {
+		name: string;
+	};
+	sender?: {
+		login: string;
+	};
+}

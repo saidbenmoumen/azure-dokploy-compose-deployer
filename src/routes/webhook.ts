@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import type { AzureEvent, GitPushEvent } from "../../types";
+import type { Context } from "hono";
+import type { AzureEvent, GitHubPushEvent } from "../../types";
 import type {
 	Application,
 	ApplicationLocation,
@@ -15,8 +16,10 @@ import {
 	generatePreviewUrl,
 	getDatabaseNameFromEnv,
 	getEnvValue,
+	getGithubRepositoryKey,
 	hash,
 	isAutoDeployEnabled,
+	isValidGithubSignature,
 	normalizeRepositoryUrl,
 	setEnvValue,
 } from "../lib/utils";
@@ -49,17 +52,61 @@ const dbManager = new DatabaseManager(
 	DATABASE_PASSWORD,
 );
 
+interface PushEvent {
+	repositoryId: string;
+	repositoryName: string;
+	repositoryKeys: Set<string>;
+	branch: string;
+	defaultBranch: string;
+	action: "delete" | "update";
+	pushedBy: string;
+}
+
+interface DeploymentResult {
+	deployedApplicationIds: string[];
+	skippedApplicationIds: string[];
+	dokployManagedApplicationIds: string[];
+}
+
 function getRepositoryKeys(
-	repository: GitPushEvent["resource"]["repository"],
+	repositoryUrls: Array<string | undefined>,
 ): Set<string> {
-	const repositoryUrls = [repository.remoteUrl, repository.sshUrl].filter(
-		(url): url is string => Boolean(url),
-	);
 	return new Set(
 		repositoryUrls
+			.filter((url): url is string => Boolean(url))
 			.map(normalizeRepositoryUrl)
 			.filter((url): url is string => Boolean(url)),
 	);
+}
+
+/**
+ * Identify the repository of a generic Git or GitHub-linked application.
+ */
+function getApplicationRepositoryKey(application: Application): string | null {
+	if (application.sourceType === "git" && application.customGitUrl) {
+		return normalizeRepositoryUrl(application.customGitUrl);
+	}
+	if (
+		application.sourceType === "github" &&
+		application.owner &&
+		application.repository
+	) {
+		return getGithubRepositoryKey(application.owner, application.repository);
+	}
+	return null;
+}
+
+function getApplicationBranch(application: Application): string | null {
+	return application.sourceType === "github"
+		? application.branch
+		: application.customGitBranch;
+}
+
+/**
+ * GitHub-linked applications are deployed on push by Dokploy's own GitHub webhook.
+ */
+function isDokployManaged(application: Application): boolean {
+	return application.sourceType === "github";
 }
 
 function findRepositoryApplications(
@@ -67,11 +114,7 @@ function findRepositoryApplications(
 	repositoryKeys: Set<string>,
 ): ApplicationLocation[] {
 	return applications.filter(({ application }) => {
-		if (application.sourceType !== "git" || !application.customGitUrl) {
-			return false;
-		}
-
-		const repositoryKey = normalizeRepositoryUrl(application.customGitUrl);
+		const repositoryKey = getApplicationRepositoryKey(application);
 		return repositoryKey !== null && repositoryKeys.has(repositoryKey);
 	});
 }
@@ -82,33 +125,18 @@ function isProtectedBranch(branch: string, defaultBranch: string): boolean {
 
 function isStagingTemplate(application: Application): boolean {
 	return (
-		application.customGitBranch === STAGING_BRANCH &&
+		getApplicationBranch(application) === STAGING_BRANCH &&
 		!application.name.endsWith(" (copy)")
 	);
 }
 
-async function deployApplications(
+async function triggerDeployments(
 	dokploy: DokployClient,
 	applications: ApplicationLocation[],
 	branch: string,
-): Promise<{
-	deployedApplicationIds: string[];
-	skippedApplicationIds: string[];
-}> {
-	const enabledApplications = applications.filter(({ application }) =>
-		isAutoDeployEnabled(application.autoDeploy),
-	);
-	const skippedApplications = applications.filter(
-		({ application }) => !isAutoDeployEnabled(application.autoDeploy),
-	);
-	for (const { application } of skippedApplications) {
-		console.log(
-			`[webhook] skipping application=${application.applicationId} branch=${branch} because auto deploy is disabled`,
-		);
-	}
-
+): Promise<void> {
 	const results = await Promise.allSettled(
-		enabledApplications.map(async ({ application }) => {
+		applications.map(async ({ application }) => {
 			console.log(
 				`[webhook] deploying application=${application.applicationId} for branch=${branch}`,
 			);
@@ -120,7 +148,7 @@ async function deployApplications(
 
 	const failedApplicationIds = results.flatMap((result, index) =>
 		result.status === "rejected"
-			? [enabledApplications[index]!.application.applicationId]
+			? [applications[index]!.application.applicationId]
 			: [],
 	);
 	if (failedApplicationIds.length > 0) {
@@ -128,22 +156,96 @@ async function deployApplications(
 			`Failed to trigger deployment for applications: ${failedApplicationIds.join(", ")}`,
 		);
 	}
+}
 
+async function deployApplications(
+	dokploy: DokployClient,
+	applications: ApplicationLocation[],
+	branch: string,
+): Promise<DeploymentResult> {
+	const skippedApplications = applications.filter(
+		({ application }) => !isAutoDeployEnabled(application.autoDeploy),
+	);
+	const autoDeployApplications = applications.filter(({ application }) =>
+		isAutoDeployEnabled(application.autoDeploy),
+	);
+	const dokployManagedApplications = autoDeployApplications.filter(
+		({ application }) => isDokployManaged(application),
+	);
+	const enabledApplications = autoDeployApplications.filter(
+		({ application }) => !isDokployManaged(application),
+	);
+	for (const { application } of skippedApplications) {
+		console.log(
+			`[webhook] skipping application=${application.applicationId} branch=${branch} because auto deploy is disabled`,
+		);
+	}
+	for (const { application } of dokployManagedApplications) {
+		console.log(
+			`[webhook] leaving application=${application.applicationId} branch=${branch} to Dokploy's GitHub auto deploy`,
+		);
+	}
+
+	await triggerDeployments(dokploy, enabledApplications, branch);
+
+	const getIds = (locations: ApplicationLocation[]) =>
+		locations.map(({ application }) => application.applicationId);
 	return {
-		deployedApplicationIds: enabledApplications.map(
-			({ application }) => application.applicationId,
-		),
-		skippedApplicationIds: skippedApplications.map(
-			({ application }) => application.applicationId,
-		),
+		deployedApplicationIds: getIds(enabledApplications),
+		skippedApplicationIds: getIds(skippedApplications),
+		dokployManagedApplicationIds: getIds(dokployManagedApplications),
 	};
 }
 
-webhookRouter.post("/azure", async (c) => {
-	try {
-		const event = await c.req.json<AzureEvent>();
+function deploymentResponse(
+	c: Context,
+	branch: string,
+	result: DeploymentResult,
+) {
+	let message: string | undefined;
+	if (result.deployedApplicationIds.length === 0) {
+		message =
+			result.dokployManagedApplicationIds.length > 0
+				? "Dokploy deploys the matching GitHub applications on push"
+				: "Auto deploy is disabled for all matching applications";
+	}
+	return c.json({
+		success: true,
+		branch,
+		applicationIds: result.deployedApplicationIds,
+		skippedApplicationIds: result.skippedApplicationIds,
+		dokployManagedApplicationIds: result.dokployManagedApplicationIds,
+		message,
+	});
+}
 
-		console.log(`[webhook] received event: ${event.eventType}`);
+function errorResponse(c: Context, error: unknown) {
+	console.error("[webhook] unhandled error:", error);
+
+	return c.json(
+		{
+			success: false,
+			message: error instanceof Error ? error.message : "Internal server error",
+			error: error instanceof Error ? error.message : "Unknown error",
+		},
+		500,
+	);
+}
+
+/**
+ * Deploy, create, or remove applications for a branch push from any provider.
+ */
+async function handlePush(c: Context, push: PushEvent) {
+	try {
+		const {
+			repositoryId,
+			repositoryName,
+			repositoryKeys,
+			branch,
+			defaultBranch,
+			action,
+			pushedBy,
+		} = push;
 
 		const DOKPLOY_URL = process.env.DOKPLOY_URL;
 		const DOKPLOY_API_TOKEN = process.env.DOKPLOY_API_TOKEN;
@@ -156,43 +258,6 @@ webhookRouter.post("/azure", async (c) => {
 			});
 		}
 
-		if (event.eventType !== "git.push") {
-			console.log(`[webhook] unhandled event type: ${event.eventType}`);
-			return c.json({
-				success: false,
-				message: `Event type ${event.eventType} not handled`,
-			});
-		}
-
-		const resource = event.resource;
-		const refUpdate = resource.refUpdates[0];
-		if (!refUpdate) {
-			console.log("[webhook] no ref updates in push event, skipping");
-			return c.json({
-				success: false,
-				message: "No ref updates in push event",
-			});
-		}
-
-		if (!refUpdate.name.startsWith("refs/heads/")) {
-			console.log(`[webhook] unsupported ref=${refUpdate.name}, skipping`);
-			return c.json({
-				success: true,
-				message: "Only branch refs are handled",
-			});
-		}
-
-		const branch = extractBranchName(refUpdate.name);
-		const defaultBranch = extractBranchName(resource.repository.defaultBranch);
-		const action =
-			refUpdate.newObjectId === ZERO_OBJECT_ID ? "delete" : "update";
-		const repositoryKeys = getRepositoryKeys(resource.repository);
-		if (repositoryKeys.size === 0) {
-			throw new Error(
-				`Unable to identify Azure repository ${resource.repository.name}`,
-			);
-		}
-
 		const dokploy = new DokployClient(DOKPLOY_URL, DOKPLOY_API_TOKEN);
 		const inventory = await getApplicationInventory(dokploy);
 		const repositoryApplications = findRepositoryApplications(
@@ -201,12 +266,12 @@ webhookRouter.post("/azure", async (c) => {
 		);
 		const targetApplications = repositoryApplications.filter(
 			({ application }) =>
-				application.customGitBranch === branch &&
+				getApplicationBranch(application) === branch &&
 				(branch !== STAGING_BRANCH || isStagingTemplate(application)),
 		);
 
 		console.log(
-			`[webhook] repository=${resource.repository.name} branch=${branch} action=${action} pushedBy=${resource.pushedBy.displayName} matchingApps=${targetApplications.length}`,
+			`[webhook] repository=${repositoryName} branch=${branch} action=${action} pushedBy=${pushedBy} matchingApps=${targetApplications.length}`,
 		);
 
 		if (action === "delete") {
@@ -226,7 +291,7 @@ webhookRouter.post("/azure", async (c) => {
 			);
 			if (previewApplications.length === 0) {
 				console.log(
-					`[webhook] no managed preview found for repository=${resource.repository.name} branch=${branch}`,
+					`[webhook] no managed preview found for repository=${repositoryName} branch=${branch}`,
 				);
 				return c.json({
 					success: true,
@@ -235,8 +300,8 @@ webhookRouter.post("/azure", async (c) => {
 			}
 
 			const currentDbName = generateDbName(
-				resource.repository.name,
-				resource.repository.id,
+				repositoryName,
+				repositoryId,
 				branch,
 			);
 			const legacyDbName = generateLegacyDbName(branch);
@@ -324,16 +389,7 @@ webhookRouter.post("/azure", async (c) => {
 				targetApplications,
 				branch,
 			);
-			return c.json({
-				success: true,
-				branch,
-				applicationIds: deploymentResult.deployedApplicationIds,
-				skippedApplicationIds: deploymentResult.skippedApplicationIds,
-				message:
-					deploymentResult.deployedApplicationIds.length === 0
-						? "Auto deploy is disabled for all matching applications"
-						: undefined,
-			});
+			return deploymentResponse(c, branch, deploymentResult);
 		}
 
 		if (isProtectedBranch(branch, defaultBranch)) {
@@ -352,7 +408,7 @@ webhookRouter.post("/azure", async (c) => {
 		);
 		if (stagingApplications.length === 0) {
 			console.log(
-				`[webhook] repository=${resource.repository.name} has no staging application, skipping preview creation`,
+				`[webhook] repository=${repositoryName} has no staging application, skipping preview creation`,
 			);
 			return c.json({
 				success: true,
@@ -362,7 +418,7 @@ webhookRouter.post("/azure", async (c) => {
 		}
 		if (stagingApplications.length > 1) {
 			throw new Error(
-				`Repository ${resource.repository.name} has multiple staging applications`,
+				`Repository ${repositoryName} has multiple staging applications`,
 			);
 		}
 
@@ -378,7 +434,7 @@ webhookRouter.post("/azure", async (c) => {
 			});
 		}
 		const lockName = `preview_${hash(
-			`${resource.repository.id}:${stagingApplication.application.applicationId}`,
+			`${repositoryId}:${stagingApplication.application.applicationId}`,
 			40,
 		)}`;
 
@@ -391,7 +447,7 @@ webhookRouter.post("/azure", async (c) => {
 			);
 			const existingApplications = currentRepositoryApplications.filter(
 				({ application }) =>
-					application.customGitBranch === branch &&
+					getApplicationBranch(application) === branch &&
 					(branch !== STAGING_BRANCH || isStagingTemplate(application)),
 			);
 			if (existingApplications.length > 0) {
@@ -400,23 +456,14 @@ webhookRouter.post("/azure", async (c) => {
 					existingApplications,
 					branch,
 				);
-				return c.json({
-					success: true,
-					branch,
-					applicationIds: deploymentResult.deployedApplicationIds,
-					skippedApplicationIds: deploymentResult.skippedApplicationIds,
-					message:
-						deploymentResult.deployedApplicationIds.length === 0
-							? "Auto deploy is disabled for all matching applications"
-							: undefined,
-				});
+				return deploymentResponse(c, branch, deploymentResult);
 			}
 
 			const currentStagingApplication = currentRepositoryApplications.find(
 				({ application }) =>
 					application.applicationId ===
 						stagingApplication.application.applicationId &&
-					application.customGitBranch === STAGING_BRANCH,
+					getApplicationBranch(application) === STAGING_BRANCH,
 			);
 			if (!currentStagingApplication) {
 				throw new Error("Staging application changed during preview creation");
@@ -450,14 +497,14 @@ webhookRouter.post("/azure", async (c) => {
 			);
 
 			const previewUrl = `https://${generatePreviewUrl(
-				resource.repository.name,
-				resource.repository.id,
+				repositoryName,
+				repositoryId,
 				branch,
 				DOKPLOY_DEV_URL,
 			)}`;
 			const dbName = generateDbName(
-				resource.repository.name,
-				resource.repository.id,
+				repositoryName,
+				repositoryId,
 				branch,
 			);
 			const usesDatabaseUrl =
@@ -509,16 +556,12 @@ webhookRouter.post("/azure", async (c) => {
 				);
 				const newApplications = addedApplications.filter(
 					(application) =>
-						application.sourceType === "git" &&
-						application.customGitBranch === STAGING_BRANCH &&
+						application.sourceType ===
+							currentStagingApplication.application.sourceType &&
+						getApplicationBranch(application) === STAGING_BRANCH &&
 						application.serverId ===
 							currentStagingApplication.application.serverId &&
-						Boolean(
-							application.customGitUrl &&
-								repositoryKeys.has(
-									normalizeRepositoryUrl(application.customGitUrl) ?? "",
-								),
-						),
+						repositoryKeys.has(getApplicationRepositoryKey(application) ?? ""),
 				);
 				if (newApplications.length !== 1) {
 					throw new Error(
@@ -559,8 +602,10 @@ webhookRouter.post("/azure", async (c) => {
 				await dokploy.updateApplication({
 					applicationId: newApplication.applicationId,
 					name: `@${branch}`,
-					description: resource.pushedBy.displayName,
-					customGitBranch: branch,
+					description: pushedBy,
+					...(isDokployManaged(newApplication)
+						? { branch }
+						: { customGitBranch: branch }),
 					env: appEnv,
 					createdAt: new Date().toISOString(),
 				});
@@ -585,7 +630,9 @@ webhookRouter.post("/azure", async (c) => {
 					certificateType: "letsencrypt",
 				});
 
-				await deployApplications(
+				// the push that created this branch predates the application, so
+				// GitHub-linked previews also need their first deployment from here
+				await triggerDeployments(
 					dokploy,
 					[
 						{
@@ -598,7 +645,7 @@ webhookRouter.post("/azure", async (c) => {
 				);
 
 				console.log(
-					`[webhook] preview deployment complete repository=${resource.repository.name} branch=${branch} url=${previewUrl} application=${newApplication.applicationId} database=${databaseCreated ? dbName : "none"}`,
+					`[webhook] preview deployment complete repository=${repositoryName} branch=${branch} url=${previewUrl} application=${newApplication.applicationId} database=${databaseCreated ? dbName : "none"}`,
 				);
 				return c.json({
 					success: true,
@@ -608,7 +655,7 @@ webhookRouter.post("/azure", async (c) => {
 				});
 			} catch (error) {
 				console.error(
-					`[webhook] error during preview creation for repository=${resource.repository.name} branch=${branch}, cleaning up...`,
+					`[webhook] error during preview creation for repository=${repositoryName} branch=${branch}, cleaning up...`,
 					error,
 				);
 				if (databaseCreated) {
@@ -656,17 +703,17 @@ webhookRouter.post("/azure", async (c) => {
 							);
 							continue;
 						}
-						const repositoryKey = application.customGitUrl
-							? normalizeRepositoryUrl(application.customGitUrl)
-							: null;
+						const repositoryKey = getApplicationRepositoryKey(application);
+						const applicationBranch = getApplicationBranch(application);
 						const isDuplicatedApplication =
-							application.sourceType === "git" &&
+							application.sourceType ===
+								currentStagingApplication.application.sourceType &&
 							application.serverId ===
 								currentStagingApplication.application.serverId &&
 							repositoryKey !== null &&
 							repositoryKeys.has(repositoryKey) &&
-							(application.customGitBranch === STAGING_BRANCH ||
-								application.customGitBranch === branch) &&
+							(applicationBranch === STAGING_BRANCH ||
+								applicationBranch === branch) &&
 							(application.name ===
 								`${currentStagingApplication.application.name} (copy)` ||
 								application.name === `@${branch}`);
@@ -703,16 +750,144 @@ webhookRouter.post("/azure", async (c) => {
 			}
 		});
 	} catch (error) {
-		console.error("[webhook] unhandled error:", error);
+		return errorResponse(c, error);
+	}
+}
 
-		return c.json(
-			{
+webhookRouter.post("/azure", async (c) => {
+	try {
+		const event = await c.req.json<AzureEvent>();
+
+		console.log(`[webhook] received event: ${event.eventType}`);
+
+		if (event.eventType !== "git.push") {
+			console.log(`[webhook] unhandled event type: ${event.eventType}`);
+			return c.json({
 				success: false,
-				message:
-					error instanceof Error ? error.message : "Internal server error",
-				error: error instanceof Error ? error.message : "Unknown error",
-			},
-			500,
+				message: `Event type ${event.eventType} not handled`,
+			});
+		}
+
+		const resource = event.resource;
+		const refUpdate = resource.refUpdates[0];
+		if (!refUpdate) {
+			console.log("[webhook] no ref updates in push event, skipping");
+			return c.json({
+				success: false,
+				message: "No ref updates in push event",
+			});
+		}
+
+		if (!refUpdate.name.startsWith("refs/heads/")) {
+			console.log(`[webhook] unsupported ref=${refUpdate.name}, skipping`);
+			return c.json({
+				success: true,
+				message: "Only branch refs are handled",
+			});
+		}
+
+		const repositoryKeys = getRepositoryKeys([
+			resource.repository.remoteUrl,
+			resource.repository.sshUrl,
+		]);
+		if (repositoryKeys.size === 0) {
+			throw new Error(
+				`Unable to identify Azure repository ${resource.repository.name}`,
+			);
+		}
+
+		return await handlePush(c, {
+			repositoryId: resource.repository.id,
+			repositoryName: resource.repository.name,
+			repositoryKeys,
+			branch: extractBranchName(refUpdate.name),
+			defaultBranch: extractBranchName(resource.repository.defaultBranch),
+			action: refUpdate.newObjectId === ZERO_OBJECT_ID ? "delete" : "update",
+			pushedBy: resource.pushedBy.displayName,
+		});
+	} catch (error) {
+		return errorResponse(c, error);
+	}
+});
+
+webhookRouter.post("/github", async (c) => {
+	try {
+		const GITHUB_WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
+		if (!GITHUB_WEBHOOK_SECRET) {
+			console.error("[webhook] missing GITHUB_WEBHOOK_SECRET");
+			return c.json(
+				{ success: false, message: "Missing GITHUB_WEBHOOK_SECRET" },
+				500,
+			);
+		}
+
+		// the signature covers the raw body, so verify before parsing
+		const body = await c.req.text();
+		if (
+			!isValidGithubSignature(
+				body,
+				c.req.header("x-hub-signature-256"),
+				GITHUB_WEBHOOK_SECRET,
+			)
+		) {
+			console.error("[webhook] rejected GitHub delivery with invalid signature");
+			return c.json({ success: false, message: "Invalid signature" }, 401);
+		}
+
+		const eventType = c.req.header("x-github-event");
+		console.log(`[webhook] received event: github.${eventType}`);
+
+		if (eventType === "ping") {
+			return c.json({ success: true, message: "pong" });
+		}
+		if (eventType !== "push") {
+			console.log(`[webhook] unhandled event type: github.${eventType}`);
+			return c.json({
+				success: false,
+				message: `Event type ${eventType} not handled`,
+			});
+		}
+
+		let event: GitHubPushEvent;
+		try {
+			event = JSON.parse(body);
+		} catch {
+			return c.json(
+				{
+					success: false,
+					message: "GitHub webhook content type must be application/json",
+				},
+				400,
+			);
+		}
+
+		if (!event.ref.startsWith("refs/heads/")) {
+			console.log(`[webhook] unsupported ref=${event.ref}, skipping`);
+			return c.json({
+				success: true,
+				message: "Only branch refs are handled",
+			});
+		}
+
+		const repository = event.repository;
+		const repositoryKeys = getRepositoryKeys([
+			repository.clone_url,
+			repository.ssh_url,
+		]);
+		repositoryKeys.add(
+			getGithubRepositoryKey(repository.owner.login, repository.name),
 		);
+
+		return await handlePush(c, {
+			repositoryId: String(repository.id),
+			repositoryName: repository.name,
+			repositoryKeys,
+			branch: extractBranchName(event.ref),
+			defaultBranch: repository.default_branch,
+			action: event.deleted ? "delete" : "update",
+			pushedBy: event.pusher?.name ?? event.sender?.login ?? "unknown",
+		});
+	} catch (error) {
+		return errorResponse(c, error);
 	}
 });

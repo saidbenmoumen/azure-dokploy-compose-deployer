@@ -1,4 +1,4 @@
-import { createHash } from "crypto";
+import { createHash, createHmac, timingSafeEqual } from "crypto";
 
 /**
  * Convert a string to a URL-safe slug
@@ -27,8 +27,38 @@ export function isAutoDeployEnabled(
 }
 
 /**
+ * Check a GitHub webhook body against its X-Hub-Signature-256 header.
+ */
+export function isValidGithubSignature(
+	body: string,
+	signature: string | undefined,
+	secret: string,
+): boolean {
+	if (!signature) return false;
+
+	const expected = Buffer.from(
+		`sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+	);
+	const received = Buffer.from(signature);
+	return (
+		expected.length === received.length && timingSafeEqual(expected, received)
+	);
+}
+
+/**
+ * Build the repository key shared by GitHub clone URLs and Dokploy GitHub applications.
+ */
+export function getGithubRepositoryKey(
+	owner: string,
+	repository: string,
+): string {
+	const repositoryName = repository.replace(/\.git$/i, "");
+	return `github://${owner.toLowerCase()}/${repositoryName.toLowerCase()}`;
+}
+
+/**
  * Normalize a Git repository URL for identity comparisons.
- * Azure HTTPS and SSH clone URLs resolve to the same repository key.
+ * HTTPS and SSH clone URLs of one Azure or GitHub repository resolve to the same key.
  */
 export function normalizeRepositoryUrl(repositoryUrl: string): string | null {
 	const trimmedUrl = repositoryUrl.trim();
@@ -92,6 +122,13 @@ export function normalizeRepositoryUrl(repositoryUrl: string): string | null {
 			segments[0]!,
 			segments[2]!,
 		);
+	}
+
+	if (
+		(host === "github.com" || host === "ssh.github.com") &&
+		segments.length === 2
+	) {
+		return getGithubRepositoryKey(segments[0]!, segments[1]!);
 	}
 
 	if (segments.length === 0) return null;

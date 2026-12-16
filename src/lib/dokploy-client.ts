@@ -84,6 +84,9 @@ export class DokployClient {
 			![
 				application.customGitUrl,
 				application.customGitBranch,
+				application.owner,
+				application.repository,
+				application.branch,
 				application.env,
 				application.serverId,
 			].every((value) => value === null || typeof value === "string") ||

@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Project Overview
 
-Auto Deploy Service — a webhook bridge between Azure DevOps and Dokploy. On `git.push`, it deploys matching applications and creates/updates/deletes preview deployments with optional per-repository, per-branch MariaDB databases. Built on **Bun** runtime with **Hono** framework. No frontend — pure backend service.
+Auto Deploy Service — a webhook bridge between Azure DevOps or GitHub and Dokploy. On a branch push, it deploys matching applications and creates/updates/deletes preview deployments with optional per-repository, per-branch MariaDB databases. Built on **Bun** runtime with **Hono** framework. No frontend — pure backend service.
 
 ## Commands
 
@@ -33,7 +33,7 @@ Tests use Bun's built-in test runner. There is no linter or formatter configured
 src/
   index.ts                  # Hono server entry point (default export with port + fetch)
   routes/
-    webhook.ts              # Dynamic application discovery and preview lifecycle
+    webhook.ts              # Azure and GitHub routes, application discovery and preview lifecycle
   lib/
     dokploy-client.ts       # Typed HTTP client wrapping Dokploy REST API
     database.ts             # DatabaseManager — MySQL database/user lifecycle
@@ -41,7 +41,7 @@ src/
     types/
       inputs/               # Auto-generated Dokploy API request types (DO NOT EDIT)
       outputs/              # Auto-generated Dokploy API response types (DO NOT EDIT)
-types.ts                    # Azure DevOps webhook event type definitions (root level)
+types.ts                    # Azure DevOps and GitHub webhook event type definitions (root level)
 ```
 
 Files under `src/lib/types/` are **auto-generated** and start with `// Auto-generated. Do not edit.` — never modify them by hand.
@@ -158,11 +158,14 @@ Accessed via `process.env.X` directly — no validation library. Two patterns:
 | `DOKPLOY_URL`        | Dokploy instance base URL                             |
 | `DOKPLOY_API_TOKEN`  | Dokploy API key                                       |
 | `DOKPLOY_DEV_URL`    | Base domain for preview URLs                          |
+| `GITHUB_WEBHOOK_SECRET` | Secret verifying `/webhook/github` deliveries; the route fails closed without it |
 
 ## Key Patterns to Know
 
-- **Application discovery:** Inventory all projects, then match generic Git applications by normalized repository URL and exact branch
+- **Provider routes:** `/webhook/azure` and `/webhook/github` only translate their payload into a `PushEvent`; `handlePush` holds all shared behavior
+- **Application discovery:** Inventory all projects, then match by repository identity and exact branch — `customGitUrl`/`customGitBranch` for generic Git applications, `owner`/`repository`/`branch` for GitHub-linked ones
 - **Auto-deploy gate:** Existing matches deploy only when `autoDeploy === true`; disabled matches still prevent preview creation
+- **Dokploy-managed deploys:** GitHub-linked applications (`sourceType: "github"`) are deployed on push by Dokploy's own webhook, so this service never triggers them on push — only the first deployment of a new preview
 - **Preview templates:** An exact `staging` branch application opts its repository into preview deployments
 - **Preview naming:** Apps are `@{branch}`; URLs and DB names include repository, branch, and hash
 - **Snapshot-diff pattern:** To find a newly duplicated application, snapshot existing IDs before duplication, then diff after
